@@ -1448,9 +1448,29 @@ static Result begin_temporary_program_index_map(
     u64 runtime_program_id, u8 program_index) {
     memset(map, 0, sizeof(*map));
 
+    u64 own_program_id = 0;
+    Result result = svcGetInfo(
+        &own_program_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+    log_line("exefs-index-map-own-program result=0x%08x id=%016llX",
+             result, (unsigned long long)own_program_id);
+    if (R_FAILED(result)) return result;
+
+    /* When kaiHEN was started through this game, KaiDump runs as one of its
+     * Programs and FS already holds the game's own map, with every Program
+     * at its index. It cannot be read back, so replacing it would lose it:
+     * restoring would then point index 0 at KaiDump's own Program, and every
+     * later open by index would return that Program's RomFS. */
+    const u64 title_mask = 0x0000fffffffff000ULL;
+    if ((own_program_id & title_mask) == (application_id & title_mask)) {
+        log_line("exefs-index-map-keep own-program=%016llX application=%016llX",
+                 (unsigned long long)own_program_id,
+                 (unsigned long long)application_id);
+        return 0;
+    }
+
     u32 current_index = 0;
     u32 current_count = 0;
-    Result result = fsGetProgramIndexForAccessLog(
+    result = fsGetProgramIndexForAccessLog(
         &current_index, &current_count);
     log_line("exefs-index-map-current result=0x%08x index=%u count=%u",
              result, current_index, current_count);
@@ -1465,13 +1485,6 @@ static Result begin_temporary_program_index_map(
         log_result("exefs-index-map-current-invalid", result);
         return result;
     }
-
-    u64 own_program_id = 0;
-    result = svcGetInfo(
-        &own_program_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
-    log_line("exefs-index-map-own-program result=0x%08x id=%016llX",
-             result, (unsigned long long)own_program_id);
-    if (R_FAILED(result)) return result;
 
     /* FS does not expose the complete map, so only replace a map that is
      * empty or contains this single, index-zero homebrew process. */
