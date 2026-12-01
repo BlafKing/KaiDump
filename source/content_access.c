@@ -1141,6 +1141,77 @@ static s64 storage_size(FsStorage *storage) {
     return size;
 }
 
+static Service g_self_fs;
+static Result open_self_filesystem_session(void);
+
+static Result open_self_addon_storage(FsStorage *out, u64 data_id,
+                                      NcmStorageId storage_id) {
+    Result result = open_self_filesystem_session();
+    if (R_FAILED(result)) return result;
+    const struct {
+        u8 storage_id;
+        u8 pad[7];
+        u64 data_id;
+    } in = {
+        .storage_id = (u8)storage_id,
+        .pad = {0},
+        .data_id = data_id,
+    };
+    return serviceDispatchIn(&g_self_fs, 202, in,
+        .out_num_objects = 1,
+        .out_objects = &out->s,
+    );
+}
+
+/* When KaiDump is launched through the DLC's owning application, asking aoc:u
+   to prepare the add-on index lets Horizon OS register any installed DataPatch
+   for this process before fsp-srv opens the add-on storage. */
+static bool prepare_self_aoc_for_dlc(const NsApplicationContentMetaStatus *dlc) {
+    Handle aoc_handle = INVALID_HANDLE;
+    Service aoc = {0};
+    Result result = smGetServiceOriginal(&aoc_handle, smEncodeName("aoc:u"));
+    if (R_SUCCEEDED(result)) {
+        serviceCreate(&aoc, aoc_handle);
+    } else {
+        result = smGetService(&aoc, "aoc:u");
+    }
+    if (R_FAILED(result)) {
+        log_line("dlc-update-aoc-open dlc=%016llX result=0x%08x",
+                 (unsigned long long)dlc->application_id, result);
+        return false;
+    }
+
+    const u64 pid_placeholder = 0;
+    u64 base_id = 0;
+    Result base_result = serviceDispatchInOut(&aoc, 5, pid_placeholder, base_id,
+        .in_send_pid = true,
+    );
+    bool matched = false;
+    if (R_SUCCEEDED(base_result) && base_id != 0 &&
+        dlc->application_id > base_id &&
+        (dlc->application_id - base_id) < 0x800ULL) {
+        matched = true;
+        const struct {
+            s32 addon_index;
+            u32 pad;
+            u64 pid_placeholder;
+        } in = {
+            .addon_index = (s32)(dlc->application_id - base_id),
+            .pad = 0,
+            .pid_placeholder = 0,
+        };
+        Result prep_result = serviceDispatchIn(&aoc, 7, in,
+            .in_send_pid = true,
+        );
+        log_line("dlc-update-aoc-prepare dlc=%016llX base=%016llX index=%d result=0x%08x",
+                 (unsigned long long)dlc->application_id,
+                 (unsigned long long)base_id, in.addon_index, prep_result);
+    }
+
+    serviceClose(&aoc);
+    return matched;
+}
+
 /* One merge decision per DLC and export. A NUP or tree export mounts each
    source several times (planning, hashing, reading); the content must be
    the same every time, so the first decision is kept and later mounts
@@ -1149,6 +1220,7 @@ typedef struct {
     u64 dlc_id;
     u32 version;
     bool merged;
+    bool use_self_fs;
     u8 storage;
     s64 size;
 } DlcUpdateDecision;
@@ -1162,7 +1234,8 @@ void reset_dlc_update_decisions(void) {
 
 static void remember_dlc_update(const NsApplicationContentMetaStatus *dlc,
                                 const NsApplicationContentMetaStatus *patch,
-                                bool merged, u8 storage, s64 size) {
+                                bool merged, bool use_self_fs, u8 storage,
+                                s64 size) {
     if (g_dlc_update_decision_count >= DLC_UPDATE_DECISIONS) {
         log_line("dlc-update-decision-not-cached dlc=%016llX",
                  (unsigned long long)dlc->application_id);
@@ -1173,6 +1246,7 @@ static void remember_dlc_update(const NsApplicationContentMetaStatus *dlc,
             .dlc_id = dlc->application_id,
             .version = patch->version,
             .merged = merged,
+            .use_self_fs = use_self_fs,
             .storage = storage,
             .size = size,
         };
@@ -1182,6 +1256,8 @@ static Result decide_patched_addon_storage(
     const NsApplicationContentMetaStatus *dlc,
     const NsApplicationContentMetaStatus *patch, FsStorage *out) {
     const Result not_merged = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    const bool self_aoc = prepare_self_aoc_for_dlc(dlc);
+
     char patch_path[FS_MAX_PATH] = {0};
     FsContentAttributes patch_attributes = 0;
     /* Also prepares the update's license when it needs one. */
@@ -1193,27 +1269,36 @@ static Result decide_patched_addon_storage(
              (unsigned long long)patch->application_id, patch->version,
              patch->storageID, result,
              R_SUCCEEDED(result) ? patch_path : "(unavailable)");
-    if (R_FAILED(result)) {
-        remember_dlc_update(dlc, patch, false, 0, -1);
+    if (R_FAILED(result) && !self_aoc) {
+        remember_dlc_update(dlc, patch, false, false, 0, -1);
         return not_merged;
     }
 
     /* A DLC update is a delta on top of its DLC, like a game update. Opened
        on its own it reports the size of the updated DLC, but reads of data
-       that comes from the DLC fail. A storage of exactly that size, opened
-       by DLC id, is the merged DLC; the size of the plain DLC means FS
-       ignored the update. */
+       that comes from the DLC fail. When the patch NCA itself cannot be opened
+       by path (e.g. missing external key on a Switch 2 DataPatch), the running
+       game's own fsp-srv session can still return the merged storage; verify
+       it differs from the plain DLC (size or RomFS header) and is readable. */
     s64 base_size = -1;
     s64 patch_size = -1;
+    u8 base_hdr[64] = {0};
+    bool base_hdr_ok = false;
     FsStorage probe = {0};
     Result base_result = fsOpenDataStorageByDataId(
         &probe, dlc->application_id, (NcmStorageId)dlc->storageID);
     if (R_SUCCEEDED(base_result)) {
         base_size = storage_size(&probe);
+        if (base_size >= (s64)sizeof(base_hdr) &&
+            R_SUCCEEDED(fsStorageRead(&probe, 0, base_hdr, sizeof(base_hdr)))) {
+            base_hdr_ok = true;
+        }
         fsStorageClose(&probe);
     }
-    Result patch_result = open_data_storage_by_path(
-        &probe, patch_path, patch_attributes, FsFileSystemType_ContentData);
+    Result patch_result = R_SUCCEEDED(result)
+        ? open_data_storage_by_path(&probe, patch_path, patch_attributes,
+                                    FsFileSystemType_ContentData)
+        : result;
     if (R_SUCCEEDED(patch_result)) {
         patch_size = storage_size(&probe);
         fsStorageClose(&probe);
@@ -1221,35 +1306,66 @@ static Result decide_patched_addon_storage(
     log_line("dlc-update-sizes dlc=%016llX base-result=0x%08x base=%lld update-result=0x%08x updated=%lld",
              (unsigned long long)dlc->application_id, base_result,
              (long long)base_size, patch_result, (long long)patch_size);
-    if (patch_size < 0 || patch_size == base_size) {
+    if (!self_aoc && (patch_size < 0 || patch_size == base_size)) {
         /* Without a distinct updated size a merged DLC cannot be told
            apart from the plain one, so do not claim one. */
         log_line("dlc-update-unverifiable dlc=%016llX",
                  (unsigned long long)dlc->application_id);
-        remember_dlc_update(dlc, patch, false, 0, -1);
+        remember_dlc_update(dlc, patch, false, false, 0, -1);
         return not_merged;
     }
 
-    /* With no explicit storage FS resolves the DLC through the add-on
-       content location resolver, where the update can be paired. */
-    const u8 storages[] = {NcmStorageId_Any, NcmStorageId_None};
-    for (size_t i = 0; i < sizeof(storages); ++i) {
+    /* Try the running game's own fsp-srv session first when matched via aoc:u,
+       then fall back to the HEN fsp-srv session with no explicit storage. */
+    const struct {
+        bool use_self;
+        u8 storage;
+    } candidates[] = {
+        { true,  NcmStorageId_None },
+        { true,  NcmStorageId_Any },
+        { true,  dlc->storageID },
+        { false, NcmStorageId_Any },
+        { false, NcmStorageId_None },
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        if (candidates[i].use_self && !self_aoc) continue;
         FsStorage candidate = {0};
-        result = fsOpenDataStorageByDataId(
-            &candidate, dlc->application_id, (NcmStorageId)storages[i]);
+        result = candidates[i].use_self
+            ? open_self_addon_storage(&candidate, dlc->application_id,
+                                      (NcmStorageId)candidates[i].storage)
+            : fsOpenDataStorageByDataId(&candidate, dlc->application_id,
+                                        (NcmStorageId)candidates[i].storage);
         const s64 size = R_SUCCEEDED(result) ? storage_size(&candidate) : -1;
-        const bool merged = R_SUCCEEDED(result) && size == patch_size;
-        log_line("dlc-update-open dlc=%016llX storage=%u result=0x%08x size=%lld merged=%u",
-                 (unsigned long long)dlc->application_id, storages[i],
-                 result, (long long)size, merged);
+        Result r0 = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+        Result rEnd = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+        u8 cand_hdr[64] = {0};
+        u8 tail_buf[64] = {0};
+        bool hdr_diff = false;
+        if (R_SUCCEEDED(result) && size >= (s64)sizeof(cand_hdr)) {
+            r0 = fsStorageRead(&candidate, 0, cand_hdr, sizeof(cand_hdr));
+            rEnd = fsStorageRead(&candidate, size - (s64)sizeof(tail_buf),
+                                 tail_buf, sizeof(tail_buf));
+            if (base_hdr_ok && R_SUCCEEDED(r0))
+                hdr_diff = memcmp(cand_hdr, base_hdr, sizeof(cand_hdr)) != 0;
+        }
+        const bool readable = R_SUCCEEDED(r0) && R_SUCCEEDED(rEnd);
+        const bool differs = (base_size > 0 && size != base_size) || hdr_diff;
+        const bool merged = R_SUCCEEDED(result) && readable && size > 0 &&
+            (patch_size > 0 ? (size == patch_size && differs) : differs);
+        log_line("dlc-update-open mode=%s dlc=%016llX storage=%u result=0x%08x size=%lld hdr-diff=%u merged=%u",
+                 candidates[i].use_self ? "self" : "hen",
+                 (unsigned long long)dlc->application_id,
+                 candidates[i].storage, result, (long long)size,
+                 hdr_diff, merged);
         if (merged) {
-            remember_dlc_update(dlc, patch, true, storages[i], size);
+            remember_dlc_update(dlc, patch, true, candidates[i].use_self,
+                                candidates[i].storage, size);
             *out = candidate;
             return 0;
         }
         if (R_SUCCEEDED(result)) fsStorageClose(&candidate);
     }
-    remember_dlc_update(dlc, patch, false, 0, -1);
+    remember_dlc_update(dlc, patch, false, false, 0, -1);
     return not_merged;
 }
 
@@ -1268,14 +1384,18 @@ Result open_patched_addon_storage(const NsApplicationContentMetaStatus *dlc,
     /* Merged before in this export: it must be merged again, or the export
        would mix two versions of this DLC. */
     FsStorage storage = {0};
-    Result result = fsOpenDataStorageByDataId(
-        &storage, dlc->application_id, (NcmStorageId)decision->storage);
+    Result result = decision->use_self_fs
+        ? open_self_addon_storage(&storage, dlc->application_id,
+                                  (NcmStorageId)decision->storage)
+        : fsOpenDataStorageByDataId(&storage, dlc->application_id,
+                                    (NcmStorageId)decision->storage);
     const s64 size = R_SUCCEEDED(result) ? storage_size(&storage) : -1;
     if (R_SUCCEEDED(result) && size == decision->size) {
         *out = storage;
         return 0;
     }
-    log_line("dlc-update-reopen-failed dlc=%016llX storage=%u result=0x%08x size=%lld expected=%lld",
+    log_line("dlc-update-reopen-failed mode=%s dlc=%016llX storage=%u result=0x%08x size=%lld expected=%lld",
+             decision->use_self_fs ? "self" : "hen",
              (unsigned long long)dlc->application_id, decision->storage,
              result, (long long)size, (long long)decision->size);
     if (R_SUCCEEDED(result)) fsStorageClose(&storage);
