@@ -557,9 +557,27 @@ void title_from_nacp(Application *app, NacpStruct *nacp) {
         }
     } else {
         NacpLanguageEntry *language = NULL;
-        if (R_FAILED(nacpGetLanguageEntry(nacp, &language))) language = NULL;
-        if (language)
+        Result language_result = g.ns_active
+            ? nsGetApplicationDesiredLanguage(nacp, &language)
+            : MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+        if (R_FAILED(language_result) || !language || !language->name[0]) {
+            language = NULL;
+            if (R_FAILED(nacpGetLanguageEntry(nacp, &language)))
+                language = NULL;
+        }
+        if (language && language->name[0]) {
             copy_display_text(app->title, sizeof(app->title), language->name);
+        } else {
+            /* nacpGetLanguageEntry calls setInitialize(), which can fail when
+               running inside a host title without set service access. Fall
+               back to the first populated NACP language slot. */
+            for (size_t i = 0; i < 16; ++i) {
+                if (!nacp->lang_data.lang[i].name[0]) continue;
+                copy_display_text(app->title, sizeof(app->title),
+                                  nacp->lang_data.lang[i].name);
+                if (app->title[0]) break;
+            }
+        }
     }
     copy_display_text(app->version, sizeof(app->version), nacp->display_version);
 }
