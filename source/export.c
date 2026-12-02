@@ -12,6 +12,9 @@ typedef struct {
     bool romfs_combined_name;
 } NupMountContext;
 
+/* Set when the failing choice is the standalone game-card Base game. */
+static bool g_failed_choice_is_base;
+
 static void unmount_nup_source(void *user) {
     NupMountContext *context = user;
     if (context->exefs_active) {
@@ -372,7 +375,10 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
         mount->version = g.meta[choice->meta_index].version;
         mount->version_set = true;
     }
-    if (R_FAILED(result)) unmount_nup_source(context);
+    if (R_FAILED(result)) {
+        if (choice->kind == CONTENT_BASE) g_failed_choice_is_base = true;
+        unmount_nup_source(context);
+    }
     log_line("nup-source-mount choice=%u kind=%u id=%016llX result=0x%08x exefs=%s romfs=%s",
              input->source_id, choice->kind,
              (unsigned long long)input->title_id, result,
@@ -972,6 +978,7 @@ void dump_title(PadState *pad) {
     g.screen = SCREEN_RESULT;
     g.romfs_base_only = false;
     g_ftp_server_failed = false;
+    g_failed_choice_is_base = false;
     free_nup_meta();
     g_ftp_stop_requested = false;
     g.exefs_base_only = false;
@@ -1078,6 +1085,8 @@ void dump_title(PadState *pad) {
                     ? export_combined_game(app->record.application_id, root, pad)
                     : export_selected_content(&g.meta[choice->meta_index], root, pad);
                 if (R_FAILED(result)) {
+                    if (choice->kind == CONTENT_BASE)
+                        g_failed_choice_is_base = true;
                     g.dump_result = result;
                     break;
                 }
@@ -1132,9 +1141,19 @@ void dump_title(PadState *pad) {
         format_result_code(code, sizeof(code), g.dump_result);
         const KnownProblem problem =
             known_problem_for_result(g.dump_result);
-        if ((problem == KNOWN_PROBLEM_DATA_IN_UPDATE &&
-             find_program_status(NcmContentMetaType_Patch)) ||
-            problem == KNOWN_PROBLEM_LICENSE) {
+        if (g_failed_choice_is_base &&
+            problem == KNOWN_PROBLEM_DATA_IN_UPDATE &&
+            find_program_status(NcmContentMetaType_Patch)) {
+            snprintf(g.status, sizeof(g.status),
+                     "Base game on this game card has no standalone data (%s). Deselect Base game and export Game with its update instead.",
+                     code);
+            log_line("export-retry-hint title=%016llX reason=base-card-no-data switch2=%u self-match=%u",
+                     (unsigned long long)app->record.application_id,
+                     is_switch2_title(app->record.application_id),
+                     g.romfs_self_matched);
+        } else if ((problem == KNOWN_PROBLEM_DATA_IN_UPDATE &&
+                    find_program_status(NcmContentMetaType_Patch)) ||
+                   problem == KNOWN_PROBLEM_LICENSE) {
             /* Expected: the base is incomplete without its unreadable
                update (Hogwarts Legacy, Dave the Diver), or the game's
                license only loads while it runs. Say why, not "see log". */

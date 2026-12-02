@@ -173,6 +173,9 @@ static void load_metadata(Application *app) {
     if (!app->title[0] && R_SUCCEEDED(language_result) && language) {
         copy_display_text(app->title, sizeof(app->title), language->name);
     }
+    if (!app->title[0]) {
+        title_from_nacp(app, &g.control_data.nacp);
+    }
     copy_display_text(app->version, sizeof(app->version),
                       g.control_data.nacp.display_version);
     log_line("control-language title=%016llX result=0x%08x name=%s",
