@@ -14,7 +14,7 @@ selected files.
    builds the selectable base/update/DLC rows.
 4. `screens.c` renders the current `AppState` and turns controller presses into
    state changes.
-5. `export.c` translates the selected rows into one of the three output forms
+5. `export.c` translates the selected rows into one of the output forms
    and sends it to SD, FTP, or USB.
 
 `app_internal.h` is private to the application layer. It contains the shared
@@ -38,6 +38,15 @@ responsibilities.
 - Extracted output uses the virtual tree for inventory and direct file access.
 - TAR presents that same tree as a sequential, uncompressed archive.
 - NUP inventories and hashes the tree before exposing or writing the archive.
+- OXP ([format 0.6](https://github.com/OunceGang/OXP/blob/main/SPEC.md)) packs that same tree into sections of zstd blocks. `oxp.c`
+  writes SD output in one pass and patches the header and tables at the end.
+  For FTP and USB it hashes everything first, then rebuilds each block when it
+  is read and checks it against the block table. Equal blocks are stored once.
+  `export.c` also mounts the logo, manual, and legal information for it; those
+  are left out, with a log line, when they cannot be read in full. Programs A
+  and B of a Switch 2 Edition follow program indices 0 and 1 of the content
+  meta. That 0 is the Switch 1 program and 1 the Switch 2 one is still to be
+  confirmed with a real dump (`oxp-edition-program` in the log).
 - FTP serves either individual virtual files or one virtual archive.
 - USB exposes the same objects through the embedded MTP responder.
 

@@ -12,11 +12,19 @@ not modify games or NAND.
 
 - Grid and list views with game names and icons
 - Base game, update, and DLC selection
-- Extracted files, TAR archives, and NUP packages
+- Extracted files, TAR archives, and OXP or NUP packages
 - Export to SD card, FTP, or USB
 
 TAR is the quickest single-file format. NUP takes longer to prepare because it
 needs to inspect and hash every file first.
+[OXP](https://github.com/OunceGang/OXP) is a compressed package format designed
+to replace NUP ([specification](https://github.com/OunceGang/OXP/blob/main/SPEC.md),
+[why OXP](https://github.com/OunceGang/OXP/blob/main/docs/why-oxp.md)). It is
+still a draft, and no loader that we know of reads it yet, so use NUP or
+extracted files if you want to play the dump now. On the SD card it is written
+in one pass; over FTP and USB the content is compressed once to measure it and
+again while it is sent. [oxp-verify](https://github.com/OunceGang/oxp-verify)
+checks a finished file on a computer.
 
 ## Requirements
 
@@ -34,7 +42,7 @@ needs to inspect and hash every file first.
 
 1. Select a game from the title browser.
 2. Choose the game content and DLC you want to export.
-3. Select Extracted, TAR, or NUP.
+3. Select Extracted, TAR, OXP, or NUP.
 4. Choose SD card, FTP, or USB as the destination.
 5. Review the selection and start the export.
 
@@ -50,7 +58,11 @@ Extracted and TAR dumps put the game in `game/` (`exefs/`, `romfs/`,
 `control.nacp` and the game's icons) and DLC in `dlc/`. Nintendo Switch 2
 Editions contain two versions of the game, which go in `game_switch1/` and
 `game_switch2/`; keep both, as some Switch 2 versions use data from the
-Switch 1 version. NUP files hold the Switch 1 version of these games.
+Switch 1 version. NUP files hold the Switch 1 version of these games. OXP
+files hold both, as programs A (program index 0) and B (program index 1),
+which are expected to be the Switch 1 and Switch 2 versions. They also include
+the boot logo, manual, and legal information when the game has them and they
+can be read, and store repeated data only once.
 
 FTP shows the address to connect to once the server starts. FTP access is
 read-only, so files cannot be uploaded or deleted. Set your FTP client to
@@ -116,11 +128,12 @@ the following devkitPro packages:
 - [`switch-sdl2_ttf`](https://github.com/devkitPro/pacman-packages/tree/master/switch/SDL2_ttf)
 - [`switch-libjpeg-turbo`](https://github.com/devkitPro/pacman-packages/tree/master/switch/libjpeg-turbo)
   — decodes the game icons
+- `switch-libzstd` — compresses OXP packages
 
 They can be installed with:
 
 ```sh
-sudo dkp-pacman -S switch-dev switch-sdl2 switch-sdl2_ttf switch-libjpeg-turbo
+sudo dkp-pacman -S switch-dev switch-sdl2 switch-sdl2_ttf switch-libjpeg-turbo switch-libzstd
 ```
 
 On systems where devkitPro uses the system `pacman`, use `pacman` in place of

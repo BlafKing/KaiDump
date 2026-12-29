@@ -6,6 +6,7 @@ FILE *g_log;
 Service g_license_context;
 Service g_license_application_context;
 u64 g_exefs_attempt;
+FsCodeInfo g_exefs_code_info;
 volatile int g_usb_stop;
 Thread g_usb_thread;
 

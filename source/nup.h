@@ -39,6 +39,15 @@ enum {
     NUP_LAYOUT_FOLDER,  /* tree output only: under NupInput.folder */
 };
 
+/* OXP program types (OXP spec 4.1.1). */
+enum {
+    OXP_PROGRAM_BASE = 0x01,
+    OXP_PROGRAM_UPDATE = 0x02,
+    OXP_PROGRAM_DLC = 0x03,
+    OXP_PROGRAM_EDITION_A = 0x04,
+    OXP_PROGRAM_EDITION_B = 0x05,
+};
+
 typedef struct {
     uint64_t title_id;
     uint32_t version;
@@ -47,6 +56,7 @@ typedef struct {
     uint8_t flags;
     uint8_t layout;
     uint8_t program_index;
+    uint8_t program_type;  /* OXP_PROGRAM_*; only OXP output uses it */
     char folder[40];
 } NupInput;
 
@@ -55,6 +65,9 @@ typedef struct {
     uint64_t size;
     uint64_t source_offset;
 } NupExternalFile;
+
+/* sizeof(FsCodeInfo) on Switch 2. */
+#define NUP_CODE_INFO_SIZE 0x1a4
 
 /* A file that tree output (extracted, TAR) adds next to a package's exefs/
    and romfs/: control.nacp and every icon_<Language>.dat. */
@@ -89,6 +102,14 @@ typedef struct {
        nup copies them; NUP output ignores them. */
     const NupControlFile *control_files;
     size_t control_file_count;
+    /* The FsCodeInfo of the mounted ExeFS (NUP_CODE_INFO_SIZE bytes), or
+       NULL. nup copies it for OXP output. */
+    const void *code_info;
+    /* Optional content for OXP output, or empty: the logo partition, the
+       manual and the legal information. */
+    char logo[32];
+    char manual[32];
+    char legal[32];
 } NupMount;
 
 typedef bool (*NupCancelCallback)(void *user);
@@ -162,5 +183,18 @@ uint64_t nupTreeTotalSize(const NupArchive *archive);
 bool nupTreeMemoryFile(const NupArchive *archive, size_t index,
                        const char **path, const uint8_t **data,
                        uint32_t *size);
+/* One input of a prepared tree, by index; false past the last one. The
+   pointers stay valid until the archive is closed. */
+typedef struct {
+    uint64_t title_id;
+    uint32_t version;
+    uint8_t program_type;
+    const char *prefix;        /* folder holding its exefs/ and romfs/ */
+    const uint8_t *code_info;  /* NUP_CODE_INFO_SIZE bytes, or NULL */
+    const NupControlFile *control_files;
+    size_t control_file_count;
+} NupPackageInfo;
+bool nupTreePackage(const NupArchive *archive, size_t index,
+                    NupPackageInfo *info);
 void nupArchiveDeactivate(NupArchive *archive);
 void nupArchiveClose(NupArchive *archive);
