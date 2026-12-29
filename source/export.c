@@ -10,7 +10,12 @@ typedef struct {
     bool romfs_active;
     bool romfs_device;
     bool romfs_combined_name;
+    bool optional_active[OPTIONAL_CONTENT_COUNT];
 } NupMountContext;
+
+static const char *const g_optional_devices[OPTIONAL_CONTENT_COUNT] = {
+    "kdlogo", "kdmanual", "kdlegal",
+};
 
 static void unmount_nup_source(void *user) {
     NupMountContext *context = user;
@@ -28,6 +33,11 @@ static void unmount_nup_source(void *user) {
         unmount_title_romfs(name, context->romfs_device);
         context->romfs_active = false;
         context->romfs_combined_name = false;
+    }
+    for (int i = 0; i < OPTIONAL_CONTENT_COUNT; ++i) {
+        if (context->optional_active[i])
+            fsdevUnmountDevice(g_optional_devices[i]);
+        context->optional_active[i] = false;
     }
 }
 
@@ -291,6 +301,163 @@ static void write_tree_memory_files(const char *root, NupArchive *tree) {
              written, failed);
 }
 
+/* Logo, manual and legal information (OXP only) --------------------------
+ * A title can lack them, and one that cannot be read is left out instead of
+ * failing the export. That is decided once per export and program, as every
+ * mount of a source must give the same files. */
+typedef struct {
+    bool used;
+    u32 source_id;
+    u8 program_index;
+    bool present[OPTIONAL_CONTENT_COUNT];
+    OptionalContent content[OPTIONAL_CONTENT_COUNT];
+} OptionalDecision;
+static OptionalDecision g_optional_decisions[META_PROGRAMS + 1];
+
+static void reset_optional_decisions(void) {
+    memset(g_optional_decisions, 0, sizeof(g_optional_decisions));
+}
+
+static Result mount_optional(OptionalContentKind kind,
+                             const OptionalContent *content,
+                             NupMountContext *context) {
+    FsFileSystem filesystem = {0};
+    Result result = fsOpenFileSystemWithId(
+        &filesystem, content->id, content->type, content->path,
+        content->attributes);
+    if (R_SUCCEEDED(result)) {
+        if (fsdevMountDevice(g_optional_devices[kind], filesystem) >= 0)
+            context->optional_active[kind] = true;
+        else
+            result = MAKERESULT(Module_Libnx, LibnxError_TooManyDevOpTabs);
+    }
+    log_line("optional-content-mount kind=%u id=%016llX result=0x%08x", kind,
+             (unsigned long long)content->id, result);
+    return result;
+}
+
+/* Reads every file: content of an update that only holds changes can open
+   and list its files, and then fail to read them. */
+static bool directory_is_readable(const char *path, size_t *files) {
+    DIR *directory = opendir(path);
+    if (!directory) return false;
+    bool ok = true;
+    struct dirent *entry;
+    while (ok && (entry = readdir(directory)) != NULL) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+            continue;
+        const size_t size = strlen(path) + strlen(entry->d_name) + 2;
+        char *child = malloc(size);
+        if (!child) {
+            ok = false;
+            break;
+        }
+        const bool slash = path[strlen(path) - 1] == '/';
+        snprintf(child, size, "%s%s%s", path, slash ? "" : "/",
+                 entry->d_name);
+        struct stat info;
+        if (stat(child, &info) != 0) {
+            ok = false;
+        } else if (S_ISDIR(info.st_mode)) {
+            ok = directory_is_readable(child, files);
+        } else {
+            FILE *file = fopen(child, "rb");
+            u64 total = 0;
+            size_t got = 0;
+            if (file) setvbuf(file, NULL, _IONBF, 0);
+            while (file && (got = fread(g_copy_buffer, 1, COPY_BUFFER_SIZE,
+                                        file)) > 0) {
+                total += got;
+                progress_tick(NULL);
+            }
+            ok = file && !ferror(file) && total == (u64)info.st_size;
+            if (file) fclose(file);
+            ++*files;
+        }
+        if (!ok) log_line("optional-content-unreadable path=%s", child);
+        free(child);
+    }
+    closedir(directory);
+    return ok;
+}
+
+static void unmount_optional(OptionalContentKind kind,
+                             NupMountContext *context) {
+    if (context->optional_active[kind])
+        fsdevUnmountDevice(g_optional_devices[kind]);
+    context->optional_active[kind] = false;
+}
+
+/* Mounts the first readable one: the update's, then the base's. */
+static bool decide_optional(OptionalContentKind kind,
+                            const ContentChoice *choice, bool base_only,
+                            OptionalContent *content,
+                            NupMountContext *context) {
+    const s32 candidates[] = {
+        choice->kind == CONTENT_GAME && !base_only ? choice->update_index : -1,
+        choice->meta_index,
+    };
+    for (size_t i = 0; i < 2; ++i) {
+        if (candidates[i] < 0 || (i && candidates[i] == candidates[0]))
+            continue;
+        if (R_FAILED(resolve_optional_content(&g.meta[candidates[i]], kind,
+                                              content)) ||
+            R_FAILED(mount_optional(kind, content, context)))
+            continue;
+        char root[32];
+        snprintf(root, sizeof(root), "%s:/", g_optional_devices[kind]);
+        size_t files = 0;
+        const bool readable = directory_is_readable(root, &files);
+        log_line("optional-content kind=%u source=%s files=%zu readable=%u",
+                 kind, i ? "base" : "update", files, readable);
+        if (readable && files) return true;
+        unmount_optional(kind, context);
+    }
+    return false;
+}
+
+static Result mount_optional_contents(const NupInput *input,
+                                      const ContentChoice *choice,
+                                      bool base_only,
+                                      NupMountContext *context,
+                                      NupMount *mount) {
+    OptionalDecision *decision = NULL;
+    for (size_t i = 0; i < META_PROGRAMS + 1 && !decision; ++i) {
+        OptionalDecision *entry = &g_optional_decisions[i];
+        if (!entry->used || (entry->source_id == input->source_id &&
+                             entry->program_index == input->program_index))
+            decision = entry;
+    }
+    if (!decision) return 0;
+    const bool decided = decision->used;
+    decision->used = true;
+    decision->source_id = input->source_id;
+    decision->program_index = input->program_index;
+
+    char *const paths[] = {mount->logo, mount->manual, mount->legal};
+    Result result = 0;
+    set_program_index_override(input->program_index == PROGRAM_INDEX_AUTO
+                                   ? -1 : input->program_index);
+    for (int i = 0; R_SUCCEEDED(result) && i < OPTIONAL_CONTENT_COUNT; ++i) {
+        const OptionalContentKind kind = (OptionalContentKind)i;
+        if (!decided)
+            decision->present[i] = decide_optional(
+                kind, choice, base_only, &decision->content[i], context);
+        else if (decision->present[i])
+            result = mount_optional(kind, &decision->content[i], context);
+        if (R_SUCCEEDED(result) && decision->present[i])
+            snprintf(paths[i], sizeof(mount->logo), "%s:/",
+                     g_optional_devices[i]);
+    }
+    set_program_index_override(-1);
+    if (!decided && !decision->present[OPTIONAL_LOGO]) {
+        g.oxp_logo_missing = true;
+        log_line("oxp-warning no-logo: program index=%u of title %016llX has no readable boot logo",
+                 input->program_index, (unsigned long long)input->title_id);
+    }
+    return result;
+}
+
 static Result mount_nup_source(const NupInput *input, NupMount *mount,
                                void *user) {
     NupMountContext *context = user;
@@ -364,9 +531,15 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
             mount->version_set = true;
         }
     }
-    if (R_SUCCEEDED(result) && context->exefs_active)
+    if (R_SUCCEEDED(result) && context->exefs_active) {
         snprintf(mount->exefs, sizeof(mount->exefs), "kdnexe:/");
+        mount->code_info = &g_exefs_code_info;
+    }
     if (R_SUCCEEDED(result)) attach_nup_meta(input, choice, base_only, mount);
+    if (R_SUCCEEDED(result) && g.output_format == OUTPUT_OXP &&
+        choice->kind != CONTENT_DLC)
+        result = mount_optional_contents(input, choice, base_only, context,
+                                         mount);
     if (R_SUCCEEDED(result) && base_only && choice->update_index >= 0) {
         /* The package holds the base game, not the update's version. */
         mount->version = g.meta[choice->meta_index].version;
@@ -429,11 +602,42 @@ static void ftp_status(void *user, const char *status, uint64_t transferred,
     draw_ftp();
 }
 
+/* The OXP type of a Switch 2 Edition's program. It follows the program index
+   in the content meta and nothing else: 0 is A, 1 is B.
+   SeedSwap also takes the program with an index above 0 (program ID 0x04...)
+   as the Switch 2 one. TODO: check it against the content meta of a real
+   Switch 2 Edition; the log prints both. */
+static u8 edition_program_type(u8 program_index) {
+    return program_index == 0 ? OXP_PROGRAM_EDITION_A
+        : program_index == 1 ? OXP_PROGRAM_EDITION_B : 0;
+}
+
+/* Whether these programs are the A/B pair of a Switch 2 Edition. Platforms
+   (through the folders, see game_program_folders) only tell an edition from
+   other titles with several programs, such as collections. */
+static bool is_edition_pair(const u8 *programs,
+                            char (*folders)[GAME_FOLDER_SIZE], s32 count) {
+    bool switch1 = false, switch2 = false, a = false, b = false;
+    for (s32 i = 0; i < count; ++i) {
+        if (!strcmp(folders[i], "game_switch1")) switch1 = true;
+        if (!strcmp(folders[i], "game_switch2")) switch2 = true;
+        if (programs[i] == 0) a = true;
+        if (programs[i] == 1) b = true;
+    }
+    if (switch1 && switch2 && !(a && b))
+        log_line("oxp-edition-unexpected-indices count=%d has-0=%u has-1=%u",
+                 count, a, b);
+    return switch1 && switch2 && a && b;
+}
+
 static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
     Application *app = &g.applications[g.selected];
-    /* NUP SPEC §3.1.2 allows one base package per container. Game already
-       contains the base, so a NUP skips a separately selected Base game;
-       extracted and TAR output keep both in game/ and base/. */
+    /* NUP SPEC §3.1.2 allows one base package per container, and so does
+       OXP (§7). Game already contains the base, so both skip a separately
+       selected Base game; extracted and TAR output keep both in game/ and
+       base/. */
+    const bool one_base = g.output_format == OUTPUT_NUP ||
+                          g.output_format == OUTPUT_OXP;
     bool game_selected = false;
     for (s32 i = 0; i < g.choice_count; ++i)
         if (g.choices[i].selected && g.choices[i].kind == CONTENT_GAME)
@@ -442,8 +646,7 @@ static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
     for (s32 i = 0; i < g.choice_count && count < capacity; ++i) {
         ContentChoice *choice = &g.choices[i];
         if (!choice->selected) continue;
-        if (choice->kind == CONTENT_BASE && game_selected &&
-            g.output_format == OUTPUT_NUP) {
+        if (choice->kind == CONTENT_BASE && game_selected && one_base) {
             log_line("nup-input-skip-base reason=game-selected");
             continue;
         }
@@ -458,6 +661,7 @@ static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
                 ? g.meta[choice->update_index].version : meta->version;
             input->kind = NUP_KIND_BASE;
             input->layout = NUP_LAYOUT_GAME;
+            input->program_type = OXP_PROGRAM_BASE;
 
             /* Multi-program titles: one input per program, each in its own
                folder (game_switch1/ + game_switch2/ for Switch 2 Editions,
@@ -467,6 +671,9 @@ static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
             s32 program_count = game_program_folders(programs, folders, 8);
             if (program_count > 1) {
                 const NupInput game = *input;
+                const bool edition_pair =
+                    g.output_format == OUTPUT_OXP &&
+                    is_edition_pair(programs, folders, program_count);
                 for (s32 p = 0; p < program_count && count < capacity; ++p) {
                     if (programs[p] && g.output_format == OUTPUT_NUP) {
                         /* NUP v1 holds one base package: the Switch 1
@@ -475,7 +682,23 @@ static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
                                  programs[p]);
                         continue;
                     }
+                    /* An OXP holds both versions of a Switch 2 Edition, or
+                       else a single base: program 0. */
+                    const u8 edition = edition_program_type(programs[p]);
+                    if (g.output_format == OUTPUT_OXP &&
+                        (edition_pair ? !edition : programs[p] != 0)) {
+                        log_line("oxp-input-skip-program index=%u",
+                                 programs[p]);
+                        continue;
+                    }
                     inputs[count] = game;
+                    if (edition_pair) {
+                        inputs[count].program_type = edition;
+                        log_line("oxp-edition-program index=%u type=%c folder=%s",
+                                 programs[p],
+                                 edition == OXP_PROGRAM_EDITION_A ? 'A' : 'B',
+                                 folders[p]);
+                    }
                     inputs[count].program_index = programs[p];
                     inputs[count].layout = NUP_LAYOUT_FOLDER;
                     memcpy(inputs[count].folder, folders[p],
@@ -490,11 +713,13 @@ static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
             input->version = meta->version;
             input->kind = NUP_KIND_BASE;
             input->layout = NUP_LAYOUT_BASE;
+            input->program_type = OXP_PROGRAM_BASE;
         } else {
             input->title_id = meta->application_id;
             input->version = meta->version;
             input->kind = NUP_KIND_ADDON;
             input->layout = NUP_LAYOUT_DLC;
+            input->program_type = OXP_PROGRAM_DLC;
         }
         ++count;
     }
@@ -927,6 +1152,146 @@ static Result serve_selected_tar_usb(PadState *pad) {
     return result;
 }
 
+/* OXP output ------------------------------------------------------------- */
+
+static Result oxp_virtual_read(void *file, uint64_t offset, void *buffer,
+                               size_t size, size_t *bytes_read) {
+    return oxpArchiveRead((OxpArchive *)file, offset, buffer, size, bytes_read);
+}
+
+static Result prepare_selected_oxp(PadState *pad, NupArchive **tree,
+                                   OxpArchive **oxp,
+                                   NupMountContext *mount_context) {
+    Result result = prepare_selected_tree(
+        pad, tree, mount_context, "Inventorying OXP contents...");
+    if (R_SUCCEEDED(result))
+        result = oxpPrepare(
+            oxp, *tree, g.applications[g.selected].record.application_id);
+    log_line("oxp-prepare result=0x%08x files=%llu content=%llu",
+             result, (unsigned long long)g.copied_files,
+             (unsigned long long)oxpContentSize(*oxp));
+    if (R_FAILED(result) && *tree) {
+        nupArchiveClose(*tree);
+        *tree = NULL;
+    }
+    g.copied_bytes = 0;
+    g.progress_total_bytes = oxpContentSize(*oxp);
+    return result;
+}
+
+/* FTP and USB need the size of the compressed package up front, so the
+   content is compressed once to measure it and again while it is sent. */
+static Result prepare_virtual_oxp(PadState *pad, NupArchive **tree,
+                                  OxpArchive **oxp,
+                                  NupMountContext *mount_context) {
+    Result result = prepare_selected_oxp(pad, tree, oxp, mount_context);
+    if (R_FAILED(result)) return result;
+    NupUiContext ui_context = {
+        .pad = pad,
+        .message = "Compressing and hashing content for virtual OXP...",
+    };
+    progress_set_labels("FILES IN ARCHIVE", "CONTENT PROCESSED");
+    draw_progress(ui_context.message);
+    result = oxpHash(*oxp, nup_cancelled, &ui_context, &g.copied_bytes);
+    log_line("oxp-virtual-prepare result=0x%08x content=%llu size=%llu",
+             result, (unsigned long long)g.copied_bytes,
+             (unsigned long long)oxpArchiveSize(*oxp));
+    if (R_FAILED(result)) {
+        oxpArchiveClose(*oxp);
+        nupArchiveClose(*tree);
+        *oxp = NULL;
+        *tree = NULL;
+        return result;
+    }
+    progress_set_labels("FILES IN ARCHIVE", "DATA TRANSFERRED");
+    g.copied_bytes = 0;
+    return 0;
+}
+
+static Result create_selected_oxp(const char *root, PadState *pad) {
+    Application *app = &g.applications[g.selected];
+    if (ensure_directory(root) != 0)
+        return MAKERESULT(Module_Libnx, LibnxError_IoError);
+    NupMountContext mount_context = {0};
+    NupArchive *tree = NULL;
+    OxpArchive *oxp = NULL;
+    Result result = prepare_selected_oxp(pad, &tree, &oxp, &mount_context);
+    if (R_FAILED(result)) return result;
+
+    char output[576];
+    char name[256];
+    build_output_name(app, ".oxp", name, sizeof(name));
+    snprintf(output, sizeof(output), "%s/%s", root, name);
+    NupUiContext ui_context = {
+        .pad = pad,
+        .message = "Writing OXP directly to SD...",
+    };
+    progress_set_labels("FILES IN ARCHIVE", "CONTENT PROCESSED");
+    draw_progress(ui_context.message);
+    result = oxpWriteDirect(output, oxp, nup_cancelled, &ui_context,
+                            &g.copied_bytes);
+    log_line("oxp-create path=%s result=0x%08x files=%llu content=%llu size=%llu",
+             output, result, (unsigned long long)g.copied_files,
+             (unsigned long long)g.copied_bytes,
+             (unsigned long long)oxpArchiveSize(oxp));
+    oxpArchiveClose(oxp);
+    nupArchiveClose(tree);
+    return result;
+}
+
+static Result serve_selected_oxp_ftp(PadState *pad) {
+    Application *app = &g.applications[g.selected];
+    NupMountContext mount_context = {0};
+    NupArchive *tree = NULL;
+    OxpArchive *oxp = NULL;
+    Result result = prepare_virtual_oxp(pad, &tree, &oxp, &mount_context);
+    if (R_FAILED(result)) return result;
+
+    char name[256];
+    build_output_name(app, ".oxp", name, sizeof(name));
+    g.ftp_address[0] = 0;
+    snprintf(g.status, sizeof(g.status), "Starting virtual read-only OXP FTP...");
+    g.screen = SCREEN_FTP;
+    draw_ftp();
+    result = ftpServeVirtualFile(
+        name, oxpArchiveSize(oxp), oxp, oxp_virtual_read, 5000,
+        ftp_stopped, ftp_status, pad);
+    if (R_FAILED(result)) g_ftp_server_failed = true;
+    log_line("ftp-finish virtual-oxp=%s result=0x%08x transferred=%llu",
+             name, result, (unsigned long long)g.copied_bytes);
+    oxpArchiveClose(oxp);
+    nupArchiveClose(tree);
+    g.screen = SCREEN_RESULT;
+    if (R_SUCCEEDED(result))
+        snprintf(g.status, sizeof(g.status),
+                 "FTP server stopped; no dump data was written to SD");
+    return result;
+}
+
+static Result serve_selected_oxp_usb(PadState *pad) {
+    Application *app = &g.applications[g.selected];
+    NupMountContext mount_context = {0};
+    NupArchive *tree = NULL;
+    OxpArchive *oxp = NULL;
+    Result result = prepare_virtual_oxp(pad, &tree, &oxp, &mount_context);
+    if (R_FAILED(result)) return result;
+
+    char name[256];
+    build_output_name(app, ".oxp", name, sizeof(name));
+    result = virtualFileMount(
+        "kdoxp", name, oxpArchiveSize(oxp), oxp, oxp_virtual_read);
+    log_result("usb-virtual-oxp-mount", result);
+    if (R_FAILED(result)) {
+        oxpArchiveClose(oxp);
+        nupArchiveClose(tree);
+        return result;
+    }
+    result = run_usb_server(pad, tree, "kdoxp:",
+                            "KaiDump virtual OXP", virtualFileUnmount);
+    oxpArchiveClose(oxp);
+    return result;
+}
+
 KnownProblem known_problem_for_result(Result result) {
     if (result_is_data_in_update(result)) return KNOWN_PROBLEM_DATA_IN_UPDATE;
     if (R_VALUE(result) == 0x7d802) return KNOWN_PROBLEM_LICENSE;
@@ -977,12 +1342,15 @@ void dump_title(PadState *pad) {
     g.exefs_base_only = false;
     g.romfs_self_matched = false;
     g.dlc_update_missing = false;
+    g.oxp_logo_missing = false;
     reset_dlc_update_decisions();
+    reset_optional_decisions();
 
     log_line("export-start title=%016llX name=%s mode=%s destination=%s icons=%u choices=%d selected=%d",
              (unsigned long long)app->record.application_id,
              app->title[0] ? app->title : "(unavailable)",
-             g.output_format == OUTPUT_NUP ? "nup"
+             g.output_format == OUTPUT_OXP ? "oxp"
+                 : g.output_format == OUTPUT_NUP ? "nup"
                  : g.output_format == OUTPUT_TAR ? "tar" : "extracted",
              g.usb_enabled ? "usb" : g.ftp_enabled ? "ftp" : "sd",
              g.icons_disabled ? 0 : 1,
@@ -1045,17 +1413,23 @@ void dump_title(PadState *pad) {
     if (g.usb_enabled) {
         g.dump_result = g.output_format == OUTPUT_NUP
             ? serve_selected_usb(pad)
+            : g.output_format == OUTPUT_OXP
+                ? serve_selected_oxp_usb(pad)
             : g.output_format == OUTPUT_TAR
                 ? serve_selected_tar_usb(pad)
                 : serve_selected_extracted_usb(pad);
     } else if (g.ftp_enabled) {
         g.dump_result = g.output_format == OUTPUT_NUP
             ? serve_selected_nup(pad)
+            : g.output_format == OUTPUT_OXP
+                ? serve_selected_oxp_ftp(pad)
             : g.output_format == OUTPUT_TAR
                 ? serve_selected_tar_ftp(pad)
                 : serve_selected_extracted_ftp(pad);
     } else if (g.output_format == OUTPUT_NUP) {
         g.dump_result = create_selected_nup(root, pad);
+    } else if (g.output_format == OUTPUT_OXP) {
+        g.dump_result = create_selected_oxp(root, pad);
     } else if (g.output_format == OUTPUT_TAR) {
         g.dump_result = create_selected_tar(root, pad);
     } else {
@@ -1094,6 +1468,8 @@ void dump_title(PadState *pad) {
             snprintf(g.status, sizeof(g.status),
                      g.output_format == OUTPUT_NUP
                          ? "%d selected content package%s archived as NUP"
+                         : g.output_format == OUTPUT_OXP
+                             ? "%d selected content package%s archived as OXP"
                          : g.output_format == OUTPUT_TAR
                              ? "%d selected content package%s archived as TAR"
                              : "%d selected content package%s exported successfully",
@@ -1109,6 +1485,12 @@ void dump_title(PadState *pad) {
             snprintf(g.status, sizeof(g.status),
                      "Some DLC was exported without its DLC update. The console only applies DLC updates for a running game, so they usually cannot be included yet: a known limitation, so there is no need to report it.");
         }
+        if (g.oxp_logo_missing) {
+            const size_t used = strlen(g.status);
+            snprintf(g.status + used, sizeof(g.status) - used,
+                     "%s This OXP has no boot logo.",
+                     used && g.status[used - 1] != '.' ? "." : "");
+        }
     } else if (R_MODULE(g.dump_result) == Module_Libnx &&
                R_DESCRIPTION(g.dump_result) == KAIDUMP_ERROR_CANCELED) {
         snprintf(g.status, sizeof(g.status),
@@ -1121,7 +1503,12 @@ void dump_title(PadState *pad) {
     } else if (R_MODULE(g.dump_result) == Module_Libnx &&
                R_DESCRIPTION(g.dump_result) == TAR_ERROR_FAT32_LIMIT) {
         snprintf(g.status, sizeof(g.status),
-                 "The SD card is FAT32 and cannot store this TAR; use FTP, USB, or Extracted Files");
+                 "The SD card is FAT32 and cannot store this archive; use FTP, USB, or Extracted Files");
+    } else if (R_MODULE(g.dump_result) == Module_Libnx &&
+               R_DESCRIPTION(g.dump_result) ==
+                   OXP_ERROR_INCOMPLETE_PROGRAM) {
+        snprintf(g.status, sizeof(g.status),
+                 "An OXP needs the game's ExeFS and control.nacp, and one could not be read; use TAR or Extracted Files, or see KaiDump.log");
     } else if (R_MODULE(g.dump_result) == Module_Libnx &&
                R_DESCRIPTION(g.dump_result) ==
                    KAIDUMP_ERROR_FAT32_FILE_LIMIT) {

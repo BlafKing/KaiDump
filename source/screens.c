@@ -497,7 +497,8 @@ static void draw_option_row(int y, const char *label, const char *value,
 static const char *output_format_name(void) {
     switch (g.output_format) {
         case OUTPUT_TAR: return "TAR archive";
-        case OUTPUT_NUP: return "NUP archive (Slowest)";
+        case OUTPUT_NUP: return "NUP archive (Uncompressed)";
+        case OUTPUT_OXP: return "OXP archive (Compressed)";
         default: return "Extracted files";
     }
 }
@@ -506,6 +507,7 @@ static const char *output_format_short_name(void) {
     switch (g.output_format) {
         case OUTPUT_TAR: return "TAR";
         case OUTPUT_NUP: return "NUP";
+        case OUTPUT_OXP: return "OXP";
         default: return "EXTRACTED";
     }
 }
@@ -519,6 +521,8 @@ static void draw_output(void) {
             ? "Browse extracted files over USB MTP."
             : g.output_format == OUTPUT_TAR
                 ? "Stream a virtual TAR over USB MTP."
+            : g.output_format == OUTPUT_OXP
+                ? "Compress the content, then stream a virtual OXP over USB."
                 : "Stream a virtual NUP over USB MTP.";
     } else if (g.ftp_enabled) {
         destination_description = !g.ftp_available
@@ -527,6 +531,8 @@ static void draw_output(void) {
                 ? "Browse extracted files over FTP."
                 : g.output_format == OUTPUT_TAR
                     ? "Stream a virtual TAR over FTP."
+                : g.output_format == OUTPUT_OXP
+                    ? "Compress the content, then stream a virtual OXP to FTP."
                     : "Hash the content, then stream a virtual NUP to FTP.";
     } else {
         destination_description = "Export output to the SD Card.";
@@ -542,6 +548,8 @@ static void draw_output(void) {
         ? "Copy ExeFS and RomFS as regular directories."
         : g.output_format == OUTPUT_TAR
             ? "One uncompressed archive, prepared without hashing content."
+        : g.output_format == OUTPUT_OXP
+            ? "One zstd-compressed package with logo, manual and signature."
             : "One unencrypted NX package containing the selected content.";
     draw_option_row(230, "Format", output_format_name(), format_description,
                     g.output_cursor == 0, 0, 0);
@@ -555,6 +563,10 @@ static void draw_output(void) {
         ? (g.icons_disabled
                ? "Only the main icon is stored in the NUP."
                : "Store the game's icon for every language in the NUP.")
+        : g.output_format == OUTPUT_OXP
+        ? (g.icons_disabled
+               ? "Only the game's names are stored in the OXP."
+               : "Store the game's icon for every language in the OXP.")
         : (g.icons_disabled
                ? "Only control.nacp is placed next to the game files."
                : "Place icon_<Language>.dat files next to the game files.");
@@ -564,6 +576,9 @@ static void draw_output(void) {
     if (g.output_format == OUTPUT_NUP && (g.ftp_enabled || g.usb_enabled))
         uiDrawText(278, 542, 15, COLOR_MUTED,
                    "Virtual output requires one hashing pass before transfer begins.");
+    else if (g.output_format == OUTPUT_OXP && (g.ftp_enabled || g.usb_enabled))
+        uiDrawText(278, 542, 15, COLOR_MUTED,
+                   "Virtual output requires one compression pass before transfer begins.");
     else if (g.output_format == OUTPUT_TAR && (g.ftp_enabled || g.usb_enabled))
         uiDrawText(278, 542, 15, COLOR_MUTED,
                    "TAR is available after a quick file inventory; no hash pass needed.");
@@ -600,6 +615,8 @@ static void draw_confirm(void) {
                        ? "Extracted files over FTP; no dump data is written to SD"
                        : g.output_format == OUTPUT_TAR
                            ? "Virtual read-only TAR over FTP; no dump data is written to SD"
+                       : g.output_format == OUTPUT_OXP
+                           ? "Virtual read-only OXP over FTP; no dump data is written to SD"
                            : "Virtual read-only NUP over FTP; no dump data is written to SD");
     else if (g.usb_enabled)
         uiDrawText(270, 331, 17, COLOR_MUTED,
@@ -607,6 +624,8 @@ static void draw_confirm(void) {
                        ? "Extracted files over USB; no dump data is written to SD"
                        : g.output_format == OUTPUT_TAR
                            ? "Virtual read-only TAR over USB; no dump data is written to SD"
+                       : g.output_format == OUTPUT_OXP
+                           ? "Virtual read-only OXP over USB; no dump data is written to SD"
                            : "Virtual read-only NUP over USB; no dump data is written to SD");
     else {
         build_output_name(app, "", output_name, sizeof(output_name));
@@ -616,7 +635,9 @@ static void draw_confirm(void) {
         } else {
             char archive_name[256];
             build_output_name(app,
-                              g.output_format == OUTPUT_NUP ? ".nup" : ".tar",
+                              g.output_format == OUTPUT_NUP ? ".nup"
+                              : g.output_format == OUTPUT_OXP ? ".oxp"
+                                                              : ".tar",
                               archive_name, sizeof(archive_name));
             snprintf(output_path, sizeof(output_path),
                      "sdmc:/switch/KaiDump/dumps/%s/%s",
@@ -696,10 +717,12 @@ void draw_usb(void) {
     if (status.state == ST_CONNECTED) heading = "USB connected";
     else if (status.state == ST_SESSION)
         heading = g.output_format == OUTPUT_NUP ? "NUP ready on USB"
+            : g.output_format == OUTPUT_OXP ? "OXP ready on USB"
             : g.output_format == OUTPUT_TAR ? "TAR ready on USB"
             : "Extracted files ready on USB";
     else if (status.state == ST_TRANSFER)
         heading = g.output_format == OUTPUT_NUP ? "Transferring NUP over USB"
+            : g.output_format == OUTPUT_OXP ? "Transferring OXP over USB"
             : g.output_format == OUTPUT_TAR ? "Transferring TAR over USB"
             : "Transferring file over USB";
     else if (status.state == ST_ERROR) heading = "USB could not start";
@@ -709,6 +732,8 @@ void draw_usb(void) {
     uiFillRoundedRect(250, 300, 780, 62, 10, COLOR_BACKGROUND);
     const char *usb_hint = g.output_format == OUTPUT_NUP
         ? "KaiDump — open the NUP file from your computer"
+        : g.output_format == OUTPUT_OXP
+            ? "KaiDump — open the OXP file from your computer"
         : g.output_format == OUTPUT_TAR
             ? "KaiDump — open the TAR file from your computer"
             : "KaiDump — browse extracted files from your computer";

@@ -753,19 +753,27 @@ bool build_nup_app_meta(bool include_version, u8 program_index,
     *out_size = 0;
     if (files) memset(files, 0, sizeof(*files));
     if (g.count <= 0) return false;
-    if (!program_index)
+    /* An OXP always needs a control.nacp: a base exported without its
+       installed update gets the base's own. */
+    const bool base_control = g.output_format == OUTPUT_OXP && !include_version;
+    if (!program_index && !base_control)
         return build_app_meta(include_version, 0, out_meta, out_size, files);
 
-    /* Another program's control replaces the title and NACP the details
+    /* Another control replaces the title, version and NACP the details
        screen shows, so keep and restore them. */
     Application *app = &g.applications[g.selected];
     char title[sizeof(app->title)];
     memcpy(title, app->title, sizeof(title));
+    char version[sizeof(app->version)];
+    memcpy(version, app->version, sizeof(version));
     NacpStruct *nacp = malloc(sizeof(*nacp));
     if (nacp) memcpy(nacp, &g.control_data.nacp, sizeof(*nacp));
+    set_control_base_only(base_control);
     bool built = build_app_meta(include_version, program_index, out_meta,
                                 out_size, files);
+    set_control_base_only(false);
     memcpy(app->title, title, sizeof(title));
+    memcpy(app->version, version, sizeof(version));
     if (nacp) {
         memcpy(&g.control_data.nacp, nacp, sizeof(*nacp));
         free(nacp);
@@ -803,7 +811,9 @@ static bool build_app_meta(bool include_version, u8 program_index,
             icon_size = g_control_icons[i].size;
         }
     }
-    if (!icon) {
+    /* NS returns the update's control, so it does not replace a base one. */
+    const bool oxp = g.output_format == OUTPUT_OXP;
+    if (!icon && !(oxp && nacp_valid)) {
         u64 actual = 0;
         Result ns_result = nsGetApplicationControlData(
             NsApplicationControlSource_Storage, app->record.application_id,
@@ -933,7 +943,8 @@ static bool build_app_meta(bool include_version, u8 program_index,
              languages, icon_languages, buffer.size, buffer.failed);
     if (files)
         collect_control_files(files,
-                              include_version && nacp_valid ? nacp : NULL,
+                              (include_version || oxp) && nacp_valid
+                                  ? nacp : NULL,
                               icon, icon_size);
     free_control_icons();
     if (buffer.failed || !buffer.size) {

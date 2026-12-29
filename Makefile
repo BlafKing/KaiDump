@@ -24,12 +24,12 @@ LIBS     := -L$(DEVKITPRO)/portlibs/switch2/lib -L$(DEVKITPRO)/libounce/lib \
             -L$(DEVKITPRO)/portlibs/switch/lib \
             -Wl,--start-group -lSDL2_ttf -lSDL2 -lEGL -lglapi \
             -ldrm_nouveau -lharfbuzz -lfreetype -lbz2 -lpng16 -ljpeg \
-            -lounce_core -lz -lstdc++ -lpthread -lm \
+            -lounce_core -lz -lzstd -lstdc++ -lpthread -lm \
             -Wl,--end-group
 
 APP_SOURCES := main.c app.c catalog.c screens.c content_access.c \
                content_export.c export.c source_io.c \
-               ui.c nup.c tar.c ftp.c virtual_file.c virtual_tree.c
+               ui.c nup.c oxp.c tar.c ftp.c virtual_file.c virtual_tree.c
 MTP_SOURCES := mtp/dataset.c mtp/mtp.c mtp/objdb.c mtp/status.c \
                mtp/usb_transport.c
 SOURCES     := $(APP_SOURCES) $(MTP_SOURCES)

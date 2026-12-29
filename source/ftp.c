@@ -18,7 +18,7 @@
 
 void log_line(const char *format, ...);
 
-/* Set while the single-file (TAR/NUP) server runs: its sessions are short,
+/* Set while the single-file (TAR/NUP/OXP) server runs: its sessions are short,
    so every command and reply goes to KaiDump.log for diagnosis. */
 static volatile bool g_ftp_trace;
 
@@ -624,10 +624,11 @@ static void serve_client(int client, struct in_addr ip, FtpWorker *worker,
     void *user = worker;
     size_t name_size = strlen(name);
     bool tar = name_size >= 4 && !strcmp(name + name_size - 4, ".tar");
+    bool oxp = name_size >= 4 && !strcmp(name + name_size - 4, ".oxp");
     const char *sending_status = tar ? "Sending TAR archive"
-                                     : "Sending NUP archive";
+        : oxp ? "Sending OXP archive" : "Sending NUP archive";
     const char *complete_status = tar ? "TAR transfer complete"
-                                      : "NUP transfer complete";
+        : oxp ? "OXP transfer complete" : "NUP transfer complete";
     int passive = -1;
     uint64_t restart = 0;
     bool ascii = false;

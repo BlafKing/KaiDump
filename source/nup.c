@@ -61,6 +61,9 @@ typedef struct {
     NupControlFile *control_files;
     size_t control_file_count;
     uint8_t *control_data;
+    uint8_t code_info[NUP_CODE_INFO_SIZE];
+    bool has_code_info;
+    char prefix[128];  /* set by build_tree */
 } PlanPackage;
 
 typedef struct {
@@ -657,10 +660,30 @@ static Result scan_sources(Plan *plan, const NupInput *inputs,
                            "romfs"))
                 result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
         }
+        const struct {
+            const char *path;
+            const char *name;
+        } optional[] = {
+            {view.logo, "logo"}, {view.manual, "manual"}, {view.legal, "legal"},
+        };
+        for (size_t j = 0; R_SUCCEEDED(result) && j < 3; ++j) {
+            if (!optional[j].path[0]) continue;
+            uint32_t dir = 0;
+            result = scan_directory(plan, optional[j].path, optional[j].name,
+                                    (uint32_t)i, cancelled, cancel_user, &dir);
+            if (R_SUCCEEDED(result) &&
+                !add_child(&plan->dirs[root], true, dir, optional[j].name))
+                result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        }
         if (R_SUCCEEDED(result))
             result = build_package_meta(package, &view);
         if (R_SUCCEEDED(result))
             result = copy_control_files(package, &view);
+        if (R_SUCCEEDED(result) && view.code_info) {
+            memcpy(package->code_info, view.code_info,
+                   sizeof(package->code_info));
+            package->has_code_info = true;
+        }
         unmount(mount_user);
         if (R_FAILED(result)) return result;
         if (!view.exefs[0] && !view.exefs_file_count && !view.romfs[0])
@@ -860,6 +883,7 @@ static Result build_tree(NupArchive *archive) {
         else
             snprintf(prefix, sizeof(prefix), "dlc/%016llX/0",
                      (unsigned long long)input->title_id);
+        memcpy(archive->plan.packages[i].prefix, prefix, sizeof(prefix));
         result = tree_add_parents(archive, prefix);
         if (R_SUCCEEDED(result))
             result = tree_walk_directory(
@@ -1519,6 +1543,23 @@ bool nupTreeMemoryFile(const NupArchive *archive, size_t index,
         return true;
     }
     return false;
+}
+
+bool nupTreePackage(const NupArchive *archive, size_t index,
+                    NupPackageInfo *info) {
+    if (!archive || !info || index >= archive->plan.package_count)
+        return false;
+    const PlanPackage *package = &archive->plan.packages[index];
+    *info = (NupPackageInfo){
+        .title_id = package->title_id,
+        .version = package->version,
+        .program_type = archive->plan.inputs[index].program_type,
+        .prefix = package->prefix,
+        .code_info = package->has_code_info ? package->code_info : NULL,
+        .control_files = package->control_files,
+        .control_file_count = package->control_file_count,
+    };
+    return true;
 }
 
 uint64_t nupTreeTotalSize(const NupArchive *archive) {

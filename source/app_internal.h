@@ -18,6 +18,7 @@
 
 #include "ftp.h"
 #include "mtp.h"
+#include "oxp.h"
 #include "nup.h"
 #include "source_io.h"
 #include "status.h"
@@ -42,6 +43,7 @@
 
 _Static_assert(sizeof(FsCodeInfo) == 0x1a4,
                "KaiDump requires current Switch 2 libounce fsp-ldr support");
+_Static_assert(sizeof(FsCodeInfo) == NUP_CODE_INFO_SIZE, "FsCodeInfo size");
 
 typedef enum {
     SCREEN_TITLES,
@@ -82,6 +84,7 @@ typedef enum {
 typedef enum {
     OUTPUT_EXTRACTED,
     OUTPUT_TAR,
+    OUTPUT_OXP,
     OUTPUT_NUP,
     OUTPUT_FORMAT_COUNT,
 } OutputFormat;
@@ -173,6 +176,8 @@ typedef struct {
     bool romfs_self_matched;
     /* A selected DLC has an installed update that could not be merged. */
     bool dlc_update_missing;
+    /* A program of the OXP has no boot logo section. */
+    bool oxp_logo_missing;
     UpdateCheck update_check;
     Result update_check_result;
     bool update_check_self_matched;
@@ -200,6 +205,8 @@ extern FILE *g_log;
 extern Service g_license_context;
 extern Service g_license_application_context;
 extern u64 g_exefs_attempt;
+/* What fsp-ldr reported for the last ExeFS it opened (signature, hash). */
+extern FsCodeInfo g_exefs_code_info;
 extern volatile int g_usb_stop;
 extern Thread g_usb_thread;
 
@@ -225,6 +232,8 @@ const char *storage_name(u8 id);
 void load_grid_icons(void);
 void load_details(void);
 Result load_control_from_content(Application *app);
+/* While set, load_control_from_content ignores the installed update. */
+void set_control_base_only(bool base_only);
 void title_from_nacp(Application *app, NacpStruct *nacp);
 
 /* Screens, input, and progress. */
@@ -255,6 +264,24 @@ Result open_data_storage_by_path(FsStorage *out, const char *path,
 Result resolve_installed_content(
     const NsApplicationContentMetaStatus *status, u8 content_type,
     char *path, size_t path_size, FsContentAttributes *attributes);
+/* Content an OXP carries when the title has it. */
+typedef enum {
+    OPTIONAL_LOGO,    /* logo partition of the Program */
+    OPTIONAL_MANUAL,  /* HtmlDocument */
+    OPTIONAL_LEGAL,   /* LegalInformation */
+    OPTIONAL_CONTENT_COUNT,
+} OptionalContentKind;
+typedef struct {
+    char path[FS_MAX_PATH];
+    FsContentAttributes attributes;
+    FsFileSystemType type;
+    u64 id;
+} OptionalContent;
+/* Finds this content for the program that open_title_exefs selects, so it
+   follows set_program_index_override. */
+Result resolve_optional_content(const NsApplicationContentMetaStatus *status,
+                                OptionalContentKind kind,
+                                OptionalContent *out);
 void close_code_filesystem(FsFileSystem *filesystem);
 Result mount_title_romfs(u64 application_id, bool *romfs_device);
 /* The base RomFS without the update (sets g.romfs_base_only when an update

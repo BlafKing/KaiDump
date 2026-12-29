@@ -567,6 +567,11 @@ void title_from_nacp(Application *app, NacpStruct *nacp) {
 /* Switch 2 Editions ship a control (NACP, icons) per program; this selects
    the one of the program at this id offset. 0 is the application's own. */
 static u8 g_control_id_offset;
+static bool g_control_base_only;
+
+void set_control_base_only(bool base_only) {
+    g_control_base_only = base_only;
+}
 
 void set_control_id_offset(u8 id_offset) {
     g_control_id_offset = id_offset;
@@ -614,7 +619,8 @@ Result load_control_from_content(Application *app) {
         NcmContentMetaType_Patch,
         NcmContentMetaType_Application,
     };
-    for (size_t wanted = 0; wanted < sizeof(wanted_types); ++wanted) {
+    for (size_t wanted = g_control_base_only ? 1 : 0;
+         wanted < sizeof(wanted_types); ++wanted) {
       for (s32 i = 0; i < count; ++i) {
         NsApplicationContentMetaStatus *status = &statuses[i];
         if (status->meta_type != wanted_types[wanted]) continue;
@@ -951,6 +957,7 @@ static Result open_code_filesystem(FsFileSystem *out, u64 program_id,
                                    u8 storage_id, u8 attributes) {
     const u64 started = armGetSystemTick();
     FsCodeInfo code_info = {0};
+    memset(&g_exefs_code_info, 0, sizeof(g_exefs_code_info));
     Handle loader_override = smGetServiceOverride(smEncodeName("fsp-ldr"));
     log_line("exefs-fsldr-begin program=%016llX storage=%u attributes=%u override=%s handle=0x%x",
              (unsigned long long)program_id, storage_id, attributes,
@@ -976,6 +983,7 @@ static Result open_code_filesystem(FsFileSystem *out, u64 program_id,
             (FsContentAttributes)attributes, out);
         log_result("exefs-fsldr-open-code", result);
         if (R_FAILED(result)) fsldrExit();
+        else g_exefs_code_info = code_info;
     }
     log_line("exefs-fsldr-finish program=%016llX storage=%u attributes=%u signed=%u session=%s result=0x%08x elapsed-us=%llu",
              (unsigned long long)program_id, storage_id, attributes,
@@ -1088,6 +1096,84 @@ Result resolve_installed_content(
     char *path, size_t path_size, FsContentAttributes *attributes) {
     return resolve_installed_content_impl(
         status, content_type, path, path_size, attributes, true, NULL, NULL);
+}
+
+Result resolve_optional_content(const NsApplicationContentMetaStatus *status,
+                                OptionalContentKind kind,
+                                OptionalContent *out) {
+    memset(out, 0, sizeof(*out));
+    Result result = ncmInitialize();
+    if (R_FAILED(result)) return result;
+
+    NcmContentMetaDatabase database = {0};
+    NcmContentStorage storage = {0};
+    NcmContentId content_id = {0};
+    const NcmContentMetaKey key = {
+        .id = status->application_id,
+        .version = status->version,
+        .type = status->meta_type,
+        .install_type = NcmContentInstallType_Full,
+    };
+    u8 attributes = 0;
+    u8 platform = 0xff;
+    u8 id_offset = 0;
+    result = ncmOpenContentMetaDatabase(&database, status->storageID);
+    if (R_SUCCEEDED(result)) {
+        result = select_installed_content(
+            &database, &key, NcmContentType_Program, &content_id, &attributes,
+            &platform, &id_offset);
+        if (R_SUCCEEDED(result) && kind != OPTIONAL_LOGO) {
+            const u8 wanted = kind == OPTIONAL_MANUAL
+                ? NcmContentType_HtmlDocument : NcmContentType_LegalInformation;
+            NcmContentInfo infos[32] = {0};
+            s32 written = 0;
+            result = ncmContentMetaDatabaseListContentInfo(
+                &database, &written, infos, 32, &key, 0);
+            s32 found = -1;
+            for (s32 i = 0; R_SUCCEEDED(result) && i < written; ++i) {
+                if (infos[i].content_type != wanted) continue;
+                if (infos[i].id_offset == id_offset) {
+                    found = i;
+                    break;
+                }
+                /* With one program, any of them is that program's. */
+                if (found < 0 && g_program_index_override < 0) found = i;
+            }
+            if (R_SUCCEEDED(result) && found < 0)
+                result = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+            if (R_SUCCEEDED(result)) {
+                content_id = infos[found].content_id;
+                attributes = infos[found].attr & 0x0f;
+            }
+        }
+        ncmContentMetaDatabaseClose(&database);
+    }
+    if (R_SUCCEEDED(result))
+        result = ncmOpenContentStorage(&storage, status->storageID);
+    if (R_SUCCEEDED(result)) {
+        result = ncmContentStorageGetPath(&storage, out->path,
+                                          sizeof(out->path), &content_id);
+        /* FS compares the id with the one in the content itself. */
+        if (R_SUCCEEDED(result) &&
+            R_FAILED(ncmContentStorageGetProgramId(
+                &storage, &out->id, &content_id,
+                (FsContentAttributes)attributes)))
+            out->id = status->application_id;
+        if (R_SUCCEEDED(result) && kind != OPTIONAL_LOGO)
+            prepare_installed_license(&storage, &content_id,
+                                      (FsContentAttributes)attributes);
+        ncmContentStorageClose(&storage);
+    }
+    ncmExit();
+    out->attributes = (FsContentAttributes)attributes;
+    /* FS has no type of its own for legal information: it is a manual. */
+    out->type = kind == OPTIONAL_LOGO ? FsFileSystemType_Logo
+                                      : FsFileSystemType_ContentManual;
+    log_line("optional-content-resolve id=%016llX meta-type=%u kind=%u id-offset=%u content-id=%016llX result=0x%08x path=%s",
+             (unsigned long long)status->application_id, status->meta_type,
+             kind, id_offset, (unsigned long long)out->id, result,
+             R_SUCCEEDED(result) ? out->path : "(unavailable)");
+    return result;
 }
 
 static Result resolve_installed_content_info(
